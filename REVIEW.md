@@ -368,3 +368,79 @@ Tags.of(self).add("ManagedBy", "CDK")
 | 17 | Minor | Cost/Tagging | No resource tags |
 | 18 | Minor | Implementation | pgvector Lambda VPC/permissions underspecified |
 | 19 | Minor | Operations | No graceful shutdown / connection draining |
+| 20 | Minor | Implementation | `librechat` database referenced in connection URL but never explicitly created |
+| 21 | Minor | Clarity | Architecture diagram ambiguous about RAG API → Aurora connection path |
+
+---
+
+## Second-Pass Review (2026-07-01)
+
+The following items were identified during a follow-up review after the plan author resolved all 19 original issues. These are minor clarifications, not regressions.
+
+### 20. `librechat` database referenced but not created
+
+**Issue:** The FerretDB connection URL in PLAN.md uses `postgres://.../librechat` as the database path, and the `MONGO_URI` references `mongodb://localhost:27017/librechat`. However, the schema setup section only defines users and grants — it never creates the `librechat` PostgreSQL database. If only the default `postgres` database exists on the Aurora cluster, FerretDB will fail to connect at container startup.
+
+**Resolution in PLAN.md:** Added `CREATE DATABASE librechat` (owned by Aurora master user) as step 1 of the schema setup Lambda/init-container, and renamed the section to "Database and schema setup" for clarity.
+
+---
+
+### 21. Architecture diagram ambiguous about RAG API → Aurora connection path
+
+**Issue:** The "Inside ECS Task" diagram shows RAG API's arrow merging into the same vertical line as FerretDB's PostgreSQL connection. A implementer could misinterpret this as RAG API routing through FerretDB, when in fact both connect independently to Aurora PostgreSQL (FerretDB via MongoDB wire protocol translation, RAG API via direct psycopg2/asyncpg on port 5432).
+
+**Resolution in PLAN.md:** Added a clarifying sentence beneath the diagram: *"RAG API connects directly to Aurora PostgreSQL (port 5432) — not through FerretDB."*
+
+---
+
+## Third-Pass Review (2026-07-01)
+
+The following items were identified during a follow-up review after items 20–21 were verified as resolved. These are refinements and clarifications, not regressions.
+
+---
+
+### 22. RDS CA certificate bundle implementation underspecified
+
+**Issue:** The plan correctly requires TLS on the FerretDB → Aurora connection and sets `sslmode=require` and `rds.force_ssl=1`, but the implementation of how the RDS CA certificate reaches the FerretDB container was vague — only saying *"bundle via custom entrypoint or use the system CA trust store."* The FerretDB image (Go binary on Alpine) may not include the RDS CA in its default cert pool, so FerretDB will fail to connect at startup when TLS is enforced.
+
+**Resolution in PLAN.md:** The entrypoint section now specifies:
+- Download the regional RDS CA bundle from `https://truststore.pki.rds.amazonaws.com/{region}/{region}-bundle.pem`
+- Set `PGSSLROOTCERT=/etc/ssl/certs/rds-ca.pem`
+- Install `ca-certificates` package in Alpine if the system trust store path is used instead
+
+---
+
+### 23. Secrets origin ambiguous — CDK-created vs. manual
+
+**Issue:** The secrets table listed 7 secrets under the DatabaseStack section, but the deployment steps only created 3 of them manually. It was unclear whether JWT_SECRET, JWT_REFRESH_SECRET, and CREDS_KEY were created by CDK or needed manual creation as well.
+
+**Resolution in PLAN.md:** The secrets table is now split into two groups with explicit headers:
+- **Created by CDK (DatabaseStack):** Aurora credentials (auto by RDS), JWT_SECRET, JWT_REFRESH_SECRET, CREDS_KEY (via `secretsmanager.Secret`)
+- **Must be created manually before deployment:** ferretdb credentials, rag credentials, nrp key
+
+---
+
+### 24. Route53 DNS left as a manual post-deploy step despite settings already collecting DOMAIN_NAME and HOSTED_ZONE_ID
+
+**Issue:** The settings schema required `DOMAIN_NAME` and `HOSTED_ZONE_ID`, and the deployment flow referenced them, but the Route53 A record (aliasing to the ALB) was listed as a manual post-deploy step (#8). This meant DNS configuration was outside the IaC boundary, no audit trail, and a manual step required for every greenfield deployment.
+
+**Resolution in PLAN.md:** Added a `### Route53` section to the ApplicationStack:
+- `route53.ARecord` alias pointing to the ALB, using the imported hosted zone
+- ACM certificate creation via `acm.Certificate` with DNS validation if `CERTIFICATE_ARN` is not provided
+- Deployment step #8 updated to: *"DNS is configured automatically by ApplicationStack (Route53 A record alias → ALB). No manual step needed."*
+
+---
+
+### 25. Database setup mechanism ambiguous — two approaches given without recommendation
+
+**Issue:** The schema setup section offered two approaches (Lambda Custom Resource or init container) without guidance. An implementer new to CDK may choose the less suitable path (init container), which lacks CDK lifecycle integration and makes secrets access harder.
+
+**Resolution in PLAN.md:** The parenthetical now reads *"(Lambda Custom Resource — consistent with the pgvector extension setup, recommended)"* with a clear recommendation. Rationale: consistency with the existing Lambda for `CREATE EXTENSION vector`, easier access to CDK-managed secrets, and full CloudFormation lifecycle management.
+
+---
+
+### 26. CDK project layout missing `config/` directory
+
+**Issue:** The project layout tree diagram did not include `librechat_cdk/config/settings.py`, which is referenced in deployment step #3. Running `cdk synth` before creating this file would fail with an import error.
+
+**Resolution in PLAN.md:** Added `├── config/` followed by `│   └── settings.py` to the project layout tree under `librechat_cdk/`.
