@@ -33,7 +33,29 @@ Inside ECS Task:
           └──────────────────────┘
 ```
 
-All AWS services: ECS Fargate, S3, Aurora Serverless PostgreSQL + pgvector, ALB, WAF.
+### Authentication Flow
+
+```
+User → Route53 → ALB (SSL) → LibreChat (OIDC client)
+                                    |
+                            unauthorized → redirect to IdP
+                                    |
+                                    v
+                          Cognito User Pool
+                           (SAML SP proxy)
+                                    |
+                            SAML redirect
+                                    |
+                                    v
+                          CILogin / Ping
+                            (SAML IdP)
+```
+
+After successful SAML auth, Cognito issues OIDC tokens to LibreChat, which validates the ID token and creates a local session. WAF rate-limiting and IP reputation rules still apply for authenticated traffic.
+
+### AWS Services
+
+All AWS services: ECS Fargate, S3, Aurora Serverless PostgreSQL + pgvector, ALB, WAF, **Cognito User Pool**.
 FerretDB runs as a sidecar translating MongoDB wire protocol to PostgreSQL queries — replaces DocumentDB entirely.
 RAG API connects directly to Aurora PostgreSQL (port 5432) — not through FerretDB.
 
@@ -41,32 +63,38 @@ Throttling handled by WAF rate-based rules (no API Gateway). Single NAT Gateway 
 
 ---
 
-## Stack Organization (3 stacks)
+## Stack Organization (4 stacks)
 
 | Stack | Resources |
 |---|---|
 | **NetworkStack** | VPC (3 AZs), subnets, 1 NAT Gateway, VPC Endpoints, S3 buckets |
 | **DatabaseStack** | Aurora Serverless v2 PostgreSQL + pgvector, Secrets |
+| **AuthStack** | Cognito User Pool, App Client, SAML IdP, Pre Token Gen Lambda, Groups |
 | **ApplicationStack** | ECS Cluster, Fargate Task Def (LibreChat + FerretDB + Redis + RAG API), ALB, WAF |
 
-Dependency: `NetworkStack → DatabaseStack → ApplicationStack`
+Dependency: `NetworkStack → DatabaseStack → ApplicationStack ← AuthStack`
+
+AuthStack has no infrastructure dependencies (no VPC or database) so it can be deployed alongside NetworkStack or DatabaseStack.
 
 ### Cross-Stack Communication
 
-Values flow between stacks using CDK exports and imports:
+Values flow between stacks using **SSM Parameter Store** (preferred over CloudFormation exports, which have a 200-export-per-stack limit):
 
 | From → To | Value | Mechanism |
 |---|---|---|
-| NetworkStack → DatabaseStack | VPC ID, isolated subnet IDs, SG IDs | `ec2.Vpc.fromLookup()` or `cfnOutput` exports |
-| NetworkStack → ApplicationStack | S3 bucket names, VPC, subnet IDs, SG IDs | `cfnOutput` exports + `s3.Bucket.fromBucketName()` |
-| DatabaseStack → ApplicationStack | Aurora cluster endpoint, port, security group | `cfnOutput` with `Fn.join` for connection string construction |
+| NetworkStack → DatabaseStack | VPC ID, isolated subnet IDs, SG IDs | `ec2.Vpc.fromLookup()` or `ssm.StringParameter` writes + `ssm.StringParameter.valueFromLookup()` |
+| NetworkStack → ApplicationStack | S3 bucket names, VPC, subnet IDs, SG IDs | `ssm.StringParameter` + `s3.Bucket.fromBucketName()` |
+| DatabaseStack → ApplicationStack | Aurora cluster endpoint, port, security group | `ssm.StringParameter` with connection strings constructed via `Fn.join` |
+| AuthStack → ApplicationStack | Cognito User Pool ID, App Client ID, OIDC Issuer URL, Client Secret ARN | `ssm.StringParameter` + Secrets Manager secret ARN |
 
-- **Aurora endpoint resolution**: `cluster.clusterEndpoint.hostname` + `cluster.clusterEndpoint.port` exported as CloudFormation outputs
+- **Aurora endpoint resolution**: `cluster.clusterEndpoint.hostname` + `cluster.clusterEndpoint.port` stored as SSM parameters
 - **FerretDB connection string** constructed in ApplicationStack via `Fn.join` and `Ref` to the cluster endpoint attribute:
   `postgres://<ferretdb_user>:<ferretdb_pass>@<aurora_endpoint>:5432/librechat?sslmode=require`
 - **RAG API connection string** constructed similarly, using the `/librechat/rag/credentials` secret and the same Aurora endpoint
-- **S3 bucket references**: Imported via `s3.Bucket.fromBucketName(this, "UploadsBucket", <exported-name>)`
+- **S3 bucket references**: Imported via `s3.Bucket.fromBucketName(this, "UploadsBucket", <ssm-parameter-value>)`
 - **Security groups**: Imported via `ec2.SecurityGroup.fromSecurityGroupId()`
+
+> ⚠️ Use SSM Parameter Store (`aws_ssm.StringParameter`) instead of CloudFormation exports (`cfnOutput`) for cross-stack values. SSM has a 10,000 parameter limit vs CloudFormation's 200 export limit per stack. This is especially important as the deployment grows (e.g., adding MeiliSearch, RabbitMQ, or monitoring stacks). For sensitive values (passwords, secrets), continue using Secrets Manager.
 
 ---
 
@@ -82,8 +110,8 @@ Values flow between stacks using CDK exports and imports:
   - S3 Gateway Endpoint (free)
   - Interface Endpoints: ECR API, ECR DKR, Secrets Manager, CloudWatch Logs, Bedrock Runtime (`com.amazonaws.{region}.bedrock-runtime` — derive from `Stack.of(self).region`, Private DNS enabled)
 - **S3**:
-  - `librechat-{env}-{account}-uploads` bucket (auto-named via `s3.Bucket()` without `bucket_name`, or with an account/env prefix to ensure global uniqueness): Block public access, presigned URL strategy, CORS for LibreChat domain, lifecycle: Glacier @ 90d → delete @ 365d
-  - `librechat-{env}-{account}-logs` bucket: ALB access logs, lifecycle: delete @ 365d
+  - `librechat-{env}-{account}-uploads` bucket (auto-named via `s3.Bucket()` without `bucket_name`, or with an account/env prefix to ensure global uniqueness): Block public access, **SSE-S3 encryption** (`encryption=s3.BucketEncryption.S3_MANAGED`), **versioning enabled** (`versioned=True`), presigned URL strategy, CORS for LibreChat domain, lifecycle: Glacier @ 90d → delete @ 365d (plus version expiration @ 365d for old versions)
+  - `librechat-{env}-{account}-logs` bucket: ALB access logs, SSE-S3 encryption, lifecycle: delete @ 365d
 
 Constructs: `ec2.Vpc`, `ec2.GatewayVpcEndpoint`, `ec2.InterfaceVpcEndpoint`, `s3.Bucket`
 
@@ -96,12 +124,16 @@ Constructs: `ec2.Vpc`, `ec2.GatewayVpcEndpoint`, `ec2.InterfaceVpcEndpoint`, `s3
 - Engine: Aurora PostgreSQL 15.5+
 - Scaling: 2.0–8 ACU, auto-pause disabled (1 ACU = ~2 GiB RAM; combined FerretDB + RAG workloads need the headroom)
 - **Backup retention**: 35 days, preferred window `03:00-04:00 UTC`
+- **Maintenance window**: `sun:05:00-sun:06:00 UTC` (must not overlap with backup window above; this avoids backup/maintenance contention)
 - **Deletion protection**: enabled (prevents accidental `cdk destroy`)
 - **Performance Insights**: enabled
-- pgvector extension enabled via Lambda Custom Resource (AwsCustomResource + psycopg2)
-  - Lambda attached to VPC (isolated subnets) with SG rule allowing 5432 from Lambda SG
-  - IAM: `AWSLambdaVPCAccessExecutionRole` managed policy attached
-  - Uses `AwsCustomResource` with `install_latest_aws_sdk=True`
+- pgvector extension enabled via a **dedicated Lambda function** (NOT `AwsCustomResource` — it does not support VPC placement)
+  - Use `python_lambda.PythonFunction` (or `nodejs_lambda.NodejsFunction`) with:
+    - VPC attachment in isolated subnets
+    - `psycopg2` bundled in a Lambda layer
+    - Security group rule allowing port 5432 from Lambda SG to Aurora SG
+    - IAM: `AWSLambdaVPCAccessExecutionRole` managed policy attached
+  - Backed by a `CustomResource` in the DatabaseStack that runs `CREATE EXTENSION vector;`
 - Data API enabled
 - Private isolated subnets, SG allows 5432 from ECS SG
 - Parameter group: `rds.force_ssl=1` (enforce TLS on all connections)
@@ -118,6 +150,7 @@ Constructs: `ec2.Vpc`, `ec2.GatewayVpcEndpoint`, `ec2.InterfaceVpcEndpoint`, `s3
 | `/librechat/creds/key` | CREDS_KEY |
 
 **Must be created manually before deployment (step #6 in Deployment Steps):**
+> ⚠️ **Deployment ordering trap**: If you run `cdk deploy --all` before creating these secrets, ApplicationStack will fail with an opaque "secret not found" error. Create these secrets in step #6 **before** deploying ApplicationStack. Consider adding a pre-deployment validation script (`scripts/validate_secrets.py`) that checks for existence of all required secrets and fails with a clear message before CloudFormation execution.
 | Secret | Contents |
 |---|---|
 | `/librechat/ferretdb/credentials` | FerretDB PG user (limited to `documentdb_data` schema) |
@@ -133,10 +166,80 @@ Constructs: `ec2.Vpc`, `ec2.GatewayVpcEndpoint`, `ec2.InterfaceVpcEndpoint`, `s3
 
 ---
 
+## AuthStack
+
+### Cognito User Pool
+- `cognito.UserPool` with `self_sign_up_enabled=False`, email-only sign-in aliases
+- Password policy: 12 char minimum, digits + symbols + uppercase + lowercase
+- `removal_policy=RemovalPolicy.RETAIN` — users/groups survive `cdk destroy`
+- Account recovery: email only
+
+### Cognito App Client (OIDC for LibreChat)
+- OAuth 2.0 authorization code grant with PKCE
+- Scopes: `openid`, `profile`, `email`
+- Callback URLs: `https://{DOMAIN_NAME}/oauth/openid/callback`, `https://{DOMAIN_NAME}/api/admin/oauth/openid/callback`
+- Logout URL: `https://{DOMAIN_NAME}/login`
+- `generate_secret=True` — client secret created by Cognito, stored in Secrets Manager
+- `supported_identity_providers`: SAML provider only (CILogin or Ping) — no Cognito-native user store exposed
+
+### SAML Identity Provider (CILogin / Ping)
+- `UserPoolIdentityProviderSaml` pointed at CILogin or Ping
+- Metadata: provided via `MetadataURL` for automatic certificate rotation, or static XML if URL is not available
+- Attribute mapping:
+  | Cognito Attribute | SAML Attribute (CILogin) | SAML Attribute (Ping) |
+  |---|---|---|
+  | `email` | `urn:oid:0.9.2342.19200300.100.1.3` | `mail` |
+  | `given_name` | `urn:oid:2.5.4.42` | `givenName` |
+  | `family_name` | `urn:oid:2.5.4.4` | `sn` |
+  | `custom:saml_groups` | `memberOf` (confirm with IdP admin) | `memberOf` or `groups` |
+- `idp_signout=True` if IdP supports SLO
+- `request_signing_algorithm=RSA_SHA256`
+
+### Cognito Domain
+- `UserPoolDomain` with unique prefix (e.g., `librechat-{env}-{account}`)
+- Hosts the managed login UI that bridges SAML → OIDC
+
+### Pre Token Generation Lambda (SAML Group → Cognito Group Mapping)
+- **Trigger**: `UserPoolOperation.PRE_TOKEN_GENERATION` with trigger event version `V2_0`
+  - ⚠️ Use `UserPoolOperation.PRE_TOKEN_GENERATION` (not `PRE_TOKEN_GENERATION_CONFIG`). The `V2_0` version enables the `groupOverrideDetails` capability needed for group mapping in the ID token.
+- **Runtime**: Node.js 20.x
+- **Purpose**: Map SAML group attribute to `cognito:groups` claim in the OIDC ID token
+- **Logic**:
+  1. Read `custom:saml_groups` user attribute (populated from SAML assertion via attribute mapping)
+  2. Parse group names from IdP format (DNs like `CN=name,OU=...,DC=...` or simple names)
+  3. Map external group names to Cognito-internal group names via a configurable mapping
+  4. Set `groupOverrideDetails.groupsToOverride` on the response so the `cognito:groups` claim appears in the ID token
+- **IAM**: Basic Lambda execution role with CloudWatch Logs write
+- **No VPC needed** — Lambda only processes the Cognito trigger event
+
+### Cognito Groups (RBAC)
+- Defined via `CfnUserPoolGroup`:
+  - `librechat-users` — standard application access (role for `OPENID_REQUIRED_ROLE`)
+  - `librechat-admins` — admin panel access (role for `OPENID_ADMIN_ROLE`)
+- Groups are populated at runtime by the Pre Token Generation Lambda from SAML attributes, not manually assigned
+
+### SAML SP Metadata (for IdP Registration)
+- **ACS URL**: `https://{cognito-domain}.auth.{region}.amazoncognito.com/saml2/idpresponse`
+- **Entity ID**: `urn:amazon:cognito:sp:{user-pool-id}`
+- **SP metadata URL**: `https://{cognito-domain}.auth.{region}.amazoncognito.com/saml2/metadata/{pool-id}`
+- These values are exported as CloudFormation outputs for manual registration in CILogin/Ping
+
+### Cross-Stack Outputs (AuthStack → ApplicationStack)
+
+| Export Name | Value |
+|---|---|
+| `librechat-user-pool-id` | User Pool ID |
+| `librechat-app-client-id` | App Client ID |
+| `librechat-openid-issuer` | `https://cognito-idp.{region}.amazonaws.com/{pool-id}` |
+| `librechat-cognito-client-secret-arn` | Secrets Manager ARN for client secret |
+
+---
+
 ## ApplicationStack
 
 ### ECS Fargate
 - **Cluster**: `ecs.Cluster`, container insights enabled
+- **Log retention**: All ECS container log groups (`librechat`, `ferretdb`, `redis`, `rag_api`) and Lambda log groups should set `log_retention=logs.RetentionDays.SIX_MONTHS` to prevent unbounded log cost growth. Similarly set retention on ALB access logs in S3 via lifecycle policy (Glacier @ 90d → delete @ 365d).
 - **Task Definition**: `ecs.FargateTaskDefinition`, 4096 CPU / 8192 MB (see sizing guide below for adjustments)
   - `stop_timeout`: 60s (grace period for containers to drain connections on shutdown)
 - LibreChat should handle SIGTERM: close active SSE streams and flush pending DB writes
@@ -144,7 +247,7 @@ Constructs: `ec2.Vpc`, `ec2.GatewayVpcEndpoint`, `ec2.InterfaceVpcEndpoint`, `s3
 - **Service**: `ecs_patterns.ApplicationLoadBalancedFargateService`
   - 2 tasks (min), auto-scale to 10 (CPU @ 70%, Memory @ 80%)
   - `assign_public_ip=False`
-  - Health check: `GET /` port 3080
+  - Health check: `GET /api/health` (or `/health`) port 3080 — use a deeper endpoint that verifies database and Redis connectivity instead of a simple `GET /` that may return 200 even when the app is in a broken state. Verify which health endpoint LibreChat exposes and configure accordingly.
 
 ### Containers (sidecar pattern in one task definition)
 
@@ -153,6 +256,28 @@ Constructs: `ec2.Vpc`, `ec2.GatewayVpcEndpoint`, `ec2.InterfaceVpcEndpoint`, `s3
 - Env vars: `HOST`, `PORT`, `NODE_ENV`, `RAG_API_URL=http://localhost:8000`, `ENDPOINTS=bedrock,custom`, `BEDROCK_AWS_DEFAULT_REGION={region}` — set from `Stack.of(self).region`, `REDIS_URI=redis://localhost:6379`
 - Secrets: JWT_SECRET, JWT_REFRESH_SECRET, CREDS_KEY, NRP_API_KEY
 - `MONGO_URI=mongodb://localhost:27017/librechat` — connects to FerretDB sidecar
+- **OIDC env vars** (from AuthStack cross-stack exports):
+  - `OPENID_CLIENT_ID` = Cognito app client ID
+  - `OPENID_CLIENT_SECRET` = Cognito client secret (from Secrets Manager)
+  - `OPENID_ISSUER` = `https://cognito-idp.{region}.amazonaws.com/{pool-id}`
+  - `OPENID_SESSION_SECRET` = generated with `openssl rand -hex 32`, stored in Secrets Manager
+  - ⚠️ **Rotation note**: If this secret is rotated, all active LibreChat sessions will be invalidated, forcing users to re-authenticate. Verify whether LibreChat supports multiple valid session secrets (some OIDC clients do). If not, plan for a maintenance window during rotation.
+  - `OPENID_SCOPE=openid profile email`
+  - `OPENID_CALLBACK_URL=/oauth/openid/callback`
+  - `DOMAIN_SERVER=https://{DOMAIN_NAME}`
+  - `DOMAIN_CLIENT=https://{DOMAIN_NAME}`
+  - `OPENID_REQUIRED_ROLE=librechat-users`
+  - `OPENID_REQUIRED_ROLE_PARAMETER_PATH=cognito:groups`
+  - `OPENID_REQUIRED_ROLE_TOKEN_KIND=id`
+  - `OPENID_ADMIN_ROLE=librechat-admins`
+  - `OPENID_ADMIN_ROLE_PARAMETER_PATH=cognito:groups`
+  - `OPENID_ADMIN_ROLE_TOKEN_KIND=id`
+  - `OPENID_EMAIL_CLAIM=email`
+  - `OPENID_USERNAME_CLAIM=sub`
+  - `ALLOW_EMAIL_LOGIN=false`
+  - `ALLOW_REGISTRATION=false`
+  - `ALLOW_PASSWORD_RESET=false`
+  - `ALLOW_SOCIAL_LOGIN=false`
 - CloudWatch Logs stream: `librechat`
 - Custom entrypoint generates `/app/librechat.yaml` at runtime. Skeleton:
 
@@ -191,7 +316,7 @@ Constructs: `ec2.Vpc`, `ec2.GatewayVpcEndpoint`, `ec2.InterfaceVpcEndpoint`, `s3
 - Port 27017
 - Env vars: `FERRETDB_POSTGRESQL_URL=postgres://<ferretdb_user>:<ferretdb_pass>@<aurora_endpoint>:5432/librechat?sslmode=require` (constructed from secrets)
 - Aurora cluster must have `rds.force_ssl` parameter set to `1` (enforce TLS on all connections)
-- The RDS CA certificate bundle must be available in the FerretDB container — the custom entrypoint downloads the regional bundle from `https://truststore.pki.rds.amazonaws.com/{region}/{region}-bundle.pem` and sets `PGSSLROOTCERT=/etc/ssl/certs/rds-ca.pem`. Use the `ca-certificates` package in the Alpine-based image if the system trust store is used instead.
+- The RDS CA certificate bundle must be available in the FerretDB container. **Preferred approach**: The Alpine-based image's system trust store (`/etc/ssl/certs/ca-certificates.crt`) already includes the Amazon RDS root CA for most regions — no action needed. **If the system trust store does not cover your region's CA**: Build a custom FerretDB image that bundles the regional bundle, or mount it via EFS. **Avoid** downloading the bundle at container startup (`wget https://truststore.pki.rds.amazonaws.com/...`) because ECS tasks in private subnets depend on NAT Gateway for outbound internet access — this adds startup latency and a single-AZ dependency.
 - CloudWatch Logs stream: `ferretdb`
 - Translates LibreChat's MongoDB wire protocol to PostgreSQL queries
 - Stores data in `documentdb_data` schema of Aurora PG
@@ -204,7 +329,7 @@ Constructs: `ec2.Vpc`, `ec2.GatewayVpcEndpoint`, `ec2.InterfaceVpcEndpoint`, `s3
 - CloudWatch Logs stream: `redis`
 - Minimal resource footprint (~30 MB RAM)
 
-**4. RAG API** (`registry.librechat.ai/danny-avila/librechat-rag-api-dev-lite:latest` — no versioned tag published yet; check registry for updates periodically)
+**4. RAG API** (`registry.librechat.ai/danny-avila/librechat-rag-api-dev-lite@sha256:<DIGEST>` — no versioned tag published yet; pin to a known-good image digest. Check the registry periodically for versioned releases and update the pin. **Do not use `:latest`** — it can introduce breaking changes during task restarts.)
 - Port 8000
 - Env vars: `DB_HOST`, `DB_PORT`, `POSTGRES_DB`, `POSTGRES_USER`, `RAG_PORT`, `EMBEDDINGS_PROVIDER`, `EMBEDDINGS_MODEL`, `PGVECTOR_CREATE_EXTENSION=False` (extension pre-installed on Aurora)
 - Secrets: POSTGRES_PASSWORD
@@ -264,6 +389,21 @@ Tags.of(app).add("ManagedBy", "CDK")
 
 This enables cost allocation by environment and operational triage.
 
+### Security Validation (cdk-nag)
+
+Add `cdk-nag` security checks to `app.py` to catch IAM, S3, and network misconfigurations during `cdk synth`:
+
+```python
+from aws_cdk import Aspects
+from cdk_nag import AwsSolutionsChecks
+Aspects.of(app).add(AwsSolutionsChecks())
+```
+
+Add `cdk-nag>=2.0.0` to `requirements.txt`. Run `cdk synth` and verify no `NagMessage` errors before deploying. Common items that will be flagged:
+- S3 buckets without `enforce_ssl`
+- Aurora clusters without explicit `storage_encrypted`
+- IAM policies with broad resource targets (narrow to specific ARNs)
+
 ### Task Sizing Guide
 
 Default: **4096 CPU / 8192 MB** — suitable for 5–20 concurrent users. Adjust based on load:
@@ -281,6 +421,16 @@ For heavy RAG usage, consider splitting LibreChat and RAG API into separate task
 ## Monitoring & Alarms
 
 Container Insights enabled on ECS Cluster. The following CloudWatch alarms are recommended:
+
+Additionally, create a **CloudWatch Dashboard** (`cloudwatch.Dashboard`) in the ApplicationStack (or a separate MonitoringStack) with widgets for:
+- ECS CPU / Memory utilization per service
+- Aurora ACU utilization and connections
+- ALB request count, latency (p50/p95/p99), and 5xx count
+- WAF BlockedRequests rate
+- ECS task count (desired vs running vs max)
+- Log Insights query results for common error patterns
+
+This dashboard provides a single-pane-of-glass view for operational triage.
 
 | Alarm | Metric | Threshold | Action |
 |---|---|---|---|
@@ -309,29 +459,62 @@ librechat-cdk/
 │   │   ├── __init__.py
 │   │   ├── network_stack.py
 │   │   ├── database_stack.py
+│   │   ├── auth_stack.py
 │   │   └── application_stack.py
 │   └── lambda/
-│       └── pgvector_setup/
-│           ├── index.py
-│           └── requirements.txt
+│       ├── pgvector_setup/
+│       │   ├── index.py
+│       │   └── requirements.txt
+│       └── saml_group_mapping/
+│           ├── index.js
+│           └── group_mapping.json   # configurable IdP group → Cognito group mapping
 └── tests/
+    ├── __init__.py
+    ├── test_network_stack.py     # CDK snapshot + assertions
+    ├── test_database_stack.py
+    ├── test_auth_stack.py
+    └── test_application_stack.py
 ```
+
+**Testing**: Use `pytest` with `aws-cdk-lib/assertions` for CDK snapshot tests and fine-grained assertions (e.g., "SG allows 5432 from ECS only", "S3 bucket has encryption enabled"). Add to `requirements.txt`:
+```
+pytest>=8.0
+aws-cdk-lib>=2.150.0
+```
+Run tests: `python -m pytest tests/ -v`
 
 ---
 
 ## Deployment Steps
 
 ```bash
-# 1. Bootstrap CDK (one-time)
-cdk bootstrap aws://ACCOUNT-NUMBER/{BEDROCK_REGION}
+# 1. Bootstrap CDK (one-time, per region)
+#    If stacks deploy resources in multiple regions, bootstrap each one:
+cdk bootstrap aws://ACCOUNT-NUMBER/us-east-1
+cdk bootstrap aws://ACCOUNT-NUMBER/us-west-2   # if needed for Bedrock or cross-region resources
 
 # 2. Install dependencies
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# 3. Configure settings in librechat_cdk/config/settings.py
-#    Schema (loaded from environment variables or cdk.json context):
+# 3. Configure settings
+#    Three options (choose one):
+#
+#    Option A — `cdk.json` context (recommended):
+#      Add a `"context"` section to cdk.json with environment-specific overrides.
+#      Use `cdk deploy --context KEY=VALUE` for per-deploy overrides.
+#      The settings module reads from `node.try_get_context("KEY")`.
+#      This is the most CDK-idiomatic approach.
+#
+#    Option B — Environment variables:
+#      The settings module reads from `os.environ.get("KEY")`.
+#      Simple, but requires shell env setup before each deploy.
+#
+#    Option C — `librechat_cdk/config/settings.py` class:
+#      Hard-coded defaults in Python. Least flexible for multi-env.
+#
+#    Schema (valid for all options):
 #
 #    # Required
 #    DOMAIN_NAME: str         # e.g., "chat.example.com"
@@ -348,6 +531,19 @@ pip install -r requirements.txt
 #    ECS_MAX_TASKS: int = 10
 #    BEDROCK_REGION: str = "us-east-1"
 #    ENVIRONMENT: str = "production"
+#
+#    # Auth (Cognito / SAML) — optional with defaults
+#    COGNITO_DOMAIN_PREFIX: str = "librechat"          # Unique Cognito domain prefix (global uniqueness)
+#    SAML_IDP_METADATA_URL: str = ""                   # CILogin/Ping metadata URL (e.g., https://idp.example.com/saml2/metadata)
+#    SAML_IDP_NAME: str = "CILogin"                    # Display name, e.g., "CILogin" or "Ping"
+#    SAML_IDP_GROUP_ATTRIBUTE: str = "memberOf"        # SAML assertion attribute for groups
+#    SAML_IDP_EMAIL_ATTRIBUTE: str = ""                # Override default email OID if needed
+#    SAML_GROUP_MAPPING: dict = {
+#        "librechat-users": "librechat-users",
+#        "librechat-admins": "librechat-admins",
+#    }
+#    SAML_IDP_SIGNOUT: bool = True                     # Enable SAML Single Logout
+#    SAML_ENCRYPTED_RESPONSES: bool = False            # Set True if IdP requires encrypted assertions
 
 # 4. Request Bedrock model access
 #    (AWS Console → Bedrock → Model access → Request Claude Sonnet 4.5)
@@ -361,13 +557,28 @@ aws secretsmanager create-secret --name /librechat/rag/credentials \
     --secret-string '{"username":"rag_api","password":"<generate-this>"}'
 aws secretsmanager create-secret --name /librechat/nrp/key \
     --secret-string "<nrp-bearer-token>"
+aws secretsmanager create-secret --name /librechat/openid/session-secret \
+    --secret-string "$(openssl rand -hex 32)"
 
 # 7. Deploy stacks in order
 cdk deploy LibreChatNetwork
-cdk deploy LibreChatDatabase   # ~25-30 min (Aurora)
+cdk deploy LibreChatDatabase     # ~25-30 min (Aurora)
+cdk deploy LibreChatAuth         # No infra deps, can deploy in parallel with Database
+
+# 8. Register Cognito SAML SP with CILogin/Ping (one-time, manual)
+#    a) Retrieve Cognito SAML metadata URL from AuthStack outputs:
+#       https://{cognito-domain}.auth.{region}.amazoncognito.com/saml2/metadata/{pool-id}
+#    b) Register as a new SAML application in CILogin or Ping using:
+#       - ACS URL: https://{cognito-domain}.auth.{region}.amazoncognito.com/saml2/idpresponse
+#       - Entity ID: urn:amazon:cognito:sp:{user-pool-id}
+#       - NameID format: emailAddress
+#       - Attribute mapping: email, givenName, surname, groups (confirm OIDs with IdP admin)
+#    c) Confirm the IdP can reach the ACS URL (no VPC/network restrictions)
+
+# 9. Deploy ApplicationStack (requires AuthStack + SAML registration + DatabaseStack complete)
 cdk deploy LibreChatApplication
 
-# 8. DNS is configured automatically by ApplicationStack (Route53 A record alias → ALB). No manual step needed.
+# 10. DNS is configured automatically by ApplicationStack (Route53 A record alias → ALB). No manual step needed.
 ```
 
 ## CI/CD Strategy
@@ -390,7 +601,7 @@ jobs:
         with: { python-version: "3.12" }
       - run: pip install -r requirements.txt
       - run: cdk synth
-      - run: cdk deploy --all --require-approval never
+      - run: cdk deploy --all --require-approval any-change
 ```
 
 For more advanced deployments, reference the [`cdk-pipelines`](https://docs.aws.amazon.com/cdk/v2/guide/cdk_pipeline.html) module to create a self-mutating deployment pipeline with approval gates.
@@ -399,12 +610,16 @@ For more advanced deployments, reference the [`cdk-pipelines`](https://docs.aws.
 
 ## Post-Deploy Manual Steps
 1. Add AI provider keys via Secrets Manager if not done (NRP key)
-2. Create initial admin account via LibreChat web UI
-3. Verify Bedrock connection: start a chat using Sonnet 4.5 — confirm streaming works
-4. Verify NRP connection: start a chat using qwen3 or gpt-oss
-5. If Bedrock streaming fails, check for `temperature`/`top_p` conflict in LibreChat's Bedrock config (Sonnet 4.5 only accepts one)
-6. Verify S3 file uploads work
-7. Test RAG by uploading a document and querying
+2. **Verify SSO flow**: navigate to `https://{DOMAIN_NAME}` → should redirect to Cognito → redirect to CILogin/Ping login → after auth, land in LibreChat with a valid session
+   - ⚠️ **First-time auto-provisioning**: Test with a brand-new SAML user who has never logged in before. If `ALLOW_REGISTRATION=false` blocks the first OIDC federated user from being created, set up a separate test with a user from each group (`librechat-users`, `librechat-admins`). The first login will reveal whether auto-provisioning works with `ALLOW_REGISTRATION=false`.
+3. **Verify RBAC filtering**: a user NOT in the `librechat-users` SAML group should receive a 401 or access denied after IdP login
+4. **Verify admin access**: a user in the `librechat-admins` SAML group should see the admin panel in LibreChat
+5. Check **Pre Token Generation Lambda** logs in CloudWatch to confirm group attribute parsing is correct (the first login will reveal the exact SAML attribute format)
+6. Verify Bedrock connection: start a chat using Sonnet 4.5 — confirm streaming works
+7. Verify NRP connection: start a chat using qwen3 or gpt-oss
+8. If Bedrock streaming fails, check for `temperature`/`top_p` conflict in LibreChat's Bedrock config (Sonnet 4.5 only accepts one)
+9. Verify S3 file uploads work
+10. Test RAG by uploading a document and querying
 
 ---
 
@@ -426,13 +641,33 @@ For more advanced deployments, reference the [`cdk-pipelines`](https://docs.aws.
 14. **NRP model catalog rotates**: NRP's model list changes as new open-weight models emerge. The `evaluating` models (kimi, minimax-m2, olmo, glm-5, gemma-small) may change or be removed. Only `main` models are included in the config. Review periodically.
 15. **NRP `dropParams`**: The custom endpoint config drops `stop`, `frequency_penalty`, and `presence_penalty` because NRP's vLLM backend may reject unsupported parameters. If a model supports these, you can re-enable them per-model.
 
+### SSO / RBAC Caveats
+
+16. **SAML attribute format varies by IdP**: CILogin and Ping may send group memberships as distinguished names (e.g., `CN=librechat-users,OU=Groups,DC=example,DC=com`), simple names (`librechat-users`), or a delimited list. The Pre Token Generation Lambda must parse the correct format. Inspect the Lambda's CloudWatch Logs during initial setup to see the raw SAML attribute value before writing the parsing logic.
+
+17. **Cognito ⇄ SAML IdP certificate rotation**: If CILogin/Ping rotates their signing certificate and the metadata was configured via `MetadataURL`, Cognito picks up the change automatically. If static metadata XML was uploaded instead, update it manually via the Cognito console or `update-identity-provider` CLI before the old certificate expires.
+
+18. **OpenID disables SAML in LibreChat**: LibreChat's codebase notes that "If OpenID is enabled, SAML authentication will be automatically disabled." This is not a concern — LibreChat only speaks OIDC (to Cognito). Cognito translates SAML to OIDC, so LibreChat never handles SAML directly.
+
+19. **IdP-initiated login**: If users should start their session from the CILogin/Ping portal rather than navigating to LibreChat first, set `idp_initiated=True` on the SAML identity provider. The IdP must send a `RelayState` parameter pointing to `https://{DOMAIN_NAME}`.
+
+20. **SAML Single Logout (SLO)**: If SLO is needed, both Cognito and the IdP must support it. Set `idp_signout=True` and ensure the IdP metadata includes a `<SingleLogoutService>` URL. LibreChat's `OPENID_USE_END_SESSION_ENDPOINT` should be set to `true`.
+
+21. **Attribute mapping OIDs**: CILogin commonly uses OID-formatted attribute names (e.g., `urn:oid:0.9.2342.19200300.100.1.3` for email). Ping uses friendlier names (e.g., `mail`, `givenName`). Confirm the exact attribute names with your IdP admin — this is the most common integration stumbling block.
+
+22. **Gap between SAML user creation and first login**: When a user authenticates via SAML for the first time, Cognito creates a user profile in the user pool and LibreChat creates a local user record. If the Pre Token Generation Lambda encounters an unexpected group attribute format, the user may be created without proper role mapping. Test with a representative user from each group before production rollout.
+
+23. **No Cognito-native users**: The app client only exposes the SAML identity provider — Cognito-native user accounts cannot log in. All administration of who can access LibreChat happens in CILogin/Ping, not in the Cognito console. The Cognito "Users" tab will show auto-created federated profiles but these cannot be modified or used for direct login.
+
+24. **Lambda cold start on first login**: The Pre Token Generation Lambda may have a ~1s cold start on the first authentication after idle. This adds negligible latency to the login flow. If it becomes a concern, configure the Lambda with `ProvisionedConcurrency=1`.
+
 ### Open Questions / Assumptions
 
-16. **Disaster recovery**: This plan covers a single-region, single-account deployment. Multi-region Aurora DR is not addressed. If needed, add cross-region Aurora read replica and Route53 failover routing.
-17. **Secret rotation**: Database passwords are created once and not rotated. For production, configure `aws secretsmanager rotate-secret` with a Lambda rotation function. Plan for connection interruption during rotation (LibreChat and FerretDB would need reconnection logic).
-18. **Expected user count**: The architecture and sizing guide target 5–20 concurrent users. Validate against actual usage and adjust task size and Aurora ACU range accordingly.
-19. **MeiliSearch + RabbitMQ**: If "Audio and search" features are needed, these services (mentioned in caveat #2) require additional infrastructure (MeiliSearch service + RabbitMQ broker) not covered here. Deploy separately or use managed alternatives (MeiliSearch Cloud, Amazon MQ).
-20. **Image build strategy**: LibreChat container images are pulled from GHCR with pinned tags. The entrypoint script runs at container start (not baked into a custom image). If significant customization is needed, consider migrating to a custom Dockerfile built in CI.
+25. **Disaster recovery**: This plan covers a single-region, single-account deployment. Multi-region Aurora DR is not addressed. If needed, add cross-region Aurora read replica and Route53 failover routing.
+26. **Secret rotation**: Database passwords are created once and not rotated. For production, configure `aws secretsmanager rotate-secret` with a Lambda rotation function. Plan for connection interruption during rotation (LibreChat and FerretDB would need reconnection logic).
+27. **Expected user count**: The architecture and sizing guide target 5–20 concurrent users. Validate against actual usage and adjust task size and Aurora ACU range accordingly.
+28. **MeiliSearch + RabbitMQ**: If "Audio and search" features are needed, these services (mentioned in caveat #2) require additional infrastructure (MeiliSearch service + RabbitMQ broker) not covered here. Deploy separately or use managed alternatives (MeiliSearch Cloud, Amazon MQ).
+29. **Image build strategy**: LibreChat container images are pulled from GHCR with pinned tags. The entrypoint script runs at container start (not baked into a custom image). If significant customization is needed, consider migrating to a custom Dockerfile built in CI.
 
 ---
 
@@ -446,13 +681,14 @@ For more advanced deployments, reference the [`cdk-pipelines`](https://docs.aws.
 | VPC Endpoints | ~$7-15 | ~$15-25 |
 | Aurora Serverless v2 (2.0-8 ACU) | ~$25-50 | ~$80-250 |
 | S3 | ~$2-5 | ~$10-20 |
+| **Cognito User Pool** (free tier: 50K MAU) | ~$0 | ~$0–5 |
 | Secrets Manager | ~$4-6 | ~$6-12 |
 | **Bedrock Sonnet 4.5** (pay-per-token) | ~$20-100 | ~$100-500 |
 | **Bedrock VPC Endpoint** | ~$7 | ~$7 |
 | WAF | ~$10-15 | ~$15-20 |
 | CloudWatch Logs | ~$5-10 | ~$20-50 |
 | Data Transfer | ~$5-20 | ~$20-100 |
-| **TOTAL** (infra only, excl. Bedrock tokens) | **~$236-342/mo** | **~$456-852/mo** |
+| **TOTAL** (infra only, excl. Bedrock tokens) | **~$236-342/mo** | **~$456-857/mo** |
 | Bedrock token costs (Sonnet 4.5: $3 input / $15 output per 1M tokens) | add $20-100 | add $100-500 |
 | NRP model usage | Free (best-effort, no SLA) | Free |
 | Redis sidecar | Included in ECS Fargate cost (negligible ~30 MB) | Included |
