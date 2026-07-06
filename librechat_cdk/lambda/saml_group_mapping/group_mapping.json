@@ -1,0 +1,4 @@
+{
+  "SAML_ADMIN_GROUP": "librechat-admins",
+  "SAML_USER_GROUP": "librechat-users"
+}
