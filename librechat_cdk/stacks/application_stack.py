@@ -5,8 +5,10 @@ from aws_cdk import (
     aws_ecs_patterns as ecs_patterns,
     aws_iam as iam,
     aws_elasticloadbalancingv2 as elbv2,
+    aws_ec2 as ec2,
     aws_route53 as route53,
     aws_route53_targets as targets,
+    aws_elasticache as elasticache,
     aws_certificatemanager as acm,
     aws_s3 as s3,
     aws_wafv2 as wafv2,
@@ -25,13 +27,38 @@ class ApplicationStack(Stack):
             cluster_name="librechat-cluster",
         )
 
-        # Task Role
-        self.task_role = iam.Role(
-            self, "LibreChatTaskRole",
+        # ElastiCache Security Group
+        self.cache_security_group = ec2.SecurityGroup(
+            self, "LibreChatCacheSG",
+            vpc=network.vpc,
+            description="Security group for ElastiCache Redis",
+            allow_all_outbound=True
+        )
+
+        # ElastiCache Serverless Cluster
+        self.cache = elasticache.CfnServerlessCache(
+            self, "LibreChatCache",
+            engine="redis",
+            serverless_cache_name=Settings.ELASTICACHE_CACHE_NAME,
+            major_engine_version="7",
+            security_group_ids=[self.cache_security_group.security_group_id]
+        )
+
+
+
+        # Task Execution Role (for pulling images, logging)
+        self.task_execution_role = iam.Role(
+            self, "LibreChatTaskExecutionRole",
             assumed_by=iam.ServicePrincipal("ecs-tasks.amazonaws.com"),
             managed_policies=[
                 iam.ManagedPolicy.from_aws_managed_policy_name("service-role/AmazonECS_TaskExecutionRole"),
             ],
+        )
+
+        # Task Role (for application permissions)
+        self.task_role = iam.Role(
+            self, "LibreChatTaskRole",
+            assumed_by=iam.ServicePrincipal("ecs-tasks.amazonaws.com"),
         )
         
         # Add custom policies
@@ -49,12 +76,18 @@ class ApplicationStack(Stack):
             resources=[
                 database.jwt_secret.secret_arn,
                 database.jwt_refresh_secret.secret_arn,
-                database.creds_key_secret.secret_arn
+                database.creds_key_secret.secret_arn,
+                database.db_secret.secret_arn,
+                database.db_url_secret.secret_arn
             ]
         ))
         self.task_role.add_to_policy(iam.PolicyStatement(
             actions=["bedrock:InvokeModel"],
-            resources=[f"arn:aws:bedrock:{self.region}::foundation-model/*"]
+            resources=[
+                f"arn:aws:bedrock:{self.region}::foundation-model/anthropic.claude-3-sonnet-20240229-v1:0",
+                f"arn:aws:bedrock:{self.region}::foundation-model/anthropic.claude-3-haiku-20240307-v1:0",
+                f"arn:aws:bedrock:{self.region}::foundation-model/amazon.titan-text-express-v1",
+            ]
         ))
 
         # Fargate Task Definition
@@ -63,6 +96,7 @@ class ApplicationStack(Stack):
             cpu=Settings.ECS_CPU,
             memory_limit_mib=Settings.ECS_MEMORY,
             task_role=self.task_role,
+            execution_role=self.task_execution_role,
         )
 
         # LibreChat Container
@@ -74,7 +108,7 @@ class ApplicationStack(Stack):
             environment={
                 "OIDC_ISSUER": f"https://cognito-idp.{self.region}.amazonaws.com/{auth.user_pool.user_pool_id}",
                 "BEDROCK_REGION": Settings.BEDROCK_REGION,
-                "REDIS_HOST": "localhost",
+                "REDIS_HOST": self.cache.attr_endpoint_address,
                 "MONGO_URI": "mongodb://localhost:27017",
                 "S3_BUCKET": network.uploads_bucket.bucket_name,
             },
@@ -85,17 +119,10 @@ class ApplicationStack(Stack):
             "FerretDB",
             image=ecs.ContainerImage.from_registry("ghcr.io/ferretdb/ferretdb:v2.1.0"),
             port_mappings=[ecs.PortMapping(container_port=27017)],
-            environment={
-                "FERRETDB_POSTGRES_URL": f"postgresql://postgres:password@{database.cluster.cluster_endpoint.hostname}:5432/postgres",
+            secrets={
+                "FERRETDB_POSTGRES_URL": ecs.Secret.from_secrets_manager(database.db_url_secret),
             },
-        )
-
-        # Redis Container
-        self.redis_container = self.task_definition.add_container(
-            "Redis",
-            image=ecs.ContainerImage.from_registry("redis:alpine"),
-            port_mappings=[ecs.PortMapping(container_port=6379)],
-            command=["redis-server", "--save", "", "--appendonly", "no"],
+            environment={},
         )
 
         # RAG API Container
@@ -137,6 +164,13 @@ class ApplicationStack(Stack):
             port="3080"
         )
 
+        # Allow ingress from ECS tasks to ElastiCache
+        self.cache_security_group.add_ingress_rule(
+            peer=self.service.service.connections.security_groups[0],
+            connection=ec2.Port.tcp(6379),
+            description="Allow Redis access from ECS tasks"
+        )
+
         # WAF WebACL
         self.waf = wafv2.CfnWebACL(
             self, "LibreChatWebACL",
@@ -153,7 +187,7 @@ class ApplicationStack(Stack):
                 wafv2.CfnWebACL.RuleProperty(
                     name="CoreRuleSet",
                     priority=1,
-                    action=wafv2.CfnWebACL.RuleActionProperty(block=wafv2.CfnWebACL.BlockActionProperty()),
+                    action=wafv2.CfnWebACL.RuleActionProperty(allow=wafv2.CfnWebACL.AllowActionProperty()),
                 visibility_config=wafv2.CfnWebACL.VisibilityConfigProperty(
                     cloud_watch_metrics_enabled=True,
                     metric_name="CoreRuleSet",

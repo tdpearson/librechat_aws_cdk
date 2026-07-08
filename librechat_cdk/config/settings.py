@@ -5,6 +5,11 @@ def get_setting(key, default):
     return os.getenv(key, default)
 
 class Settings:
+    # General
+    ENVIRONMENT = get_setting("ENVIRONMENT", "DEV")
+    ELASTICACHE_ENABLED = get_setting("ELASTICACHE_ENABLED", "true").lower() == "true"
+    ELASTICACHE_CACHE_NAME = get_setting("ELASTICACHE_CACHE_NAME", "librechat-cache")
+
     # Domain and SSL
     DOMAIN_NAME = get_setting("DOMAIN_NAME", "librechat.example.com")
     HOSTED_ZONE_ID = get_setting("HOSTED_ZONE_ID", "")

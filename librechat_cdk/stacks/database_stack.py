@@ -32,6 +32,7 @@ class DatabaseStack(Stack):
             backup=rds.BackupProps(retention=Duration.days(35)),
             deletion_protection=True,
             enable_performance_insights=True,
+            default_database_name="postgres",
             parameter_group=rds.ParameterGroup.for_cluster(
                 self, "LibreChatDBParamGroup",
                 engine=rds.DatabaseClusterEngine.aurora_postgres(
@@ -42,6 +43,26 @@ class DatabaseStack(Stack):
                 },
             ),
         )
+
+        # Database master password secret
+        self.db_secret = secretsmanager.Secret(
+            self, "DbMasterSecret",
+            secret_name="/librechat/db/master",
+            generate_secret_string=secretsmanager.SecretStringGenerator(
+                require_each_included_type=True,
+                exclude_punctuation=True,
+            ),
+        )
+        # Database connection URL secret
+        self.db_url_secret = secretsmanager.Secret(
+            self, "DbUrlSecret",
+            secret_name="/librechat/db/url",
+            generate_secret_string=secretsmanager.SecretStringGenerator(
+                require_each_included_type=True,
+                exclude_punctuation=True,
+            ),
+        )
+        # Note: In a real scenario, we'd link this secret to the cluster, but for now, we'll use it as the source of truth for our connection string
 
         # Secrets Manager secrets
         self.jwt_secret = secretsmanager.Secret(

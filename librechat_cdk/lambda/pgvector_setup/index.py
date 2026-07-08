@@ -2,8 +2,8 @@ import psycopg2
 import os
 
 def handler(event, context):
-    db_host = os.environ['DB_HOST']
-    db_name = os.environ['DB_NAME']
+    db_host = event['ResourceProperties'].get('ClusterEndpoint')
+    db_name = event['ResourceProperties'].get('DBName', 'postgres')
     db_user = os.environ['DB_USER']
     db_password = os.environ['DB_PASSWORD']
     

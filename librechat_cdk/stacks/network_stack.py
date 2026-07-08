@@ -18,7 +18,7 @@ class NetworkStack(Stack):
             self, "LibreChatVPC",
             ip_addresses=ec2.IpAddresses.cidr(Settings.VPC_CIDR),
             max_azs=3,
-            nat_gateways=1,
+             nat_gateways=3,
             subnet_configuration=[
                 ec2.SubnetConfiguration(
                     name="Public",
@@ -90,7 +90,7 @@ class NetworkStack(Stack):
                     expiration=Duration.days(365),
                 ),
             ],
-            removal_policy=RemovalPolicy.RETAIN if Settings.DOMAIN_NAME != "librechat.example.com" else RemovalPolicy.DESTROY # RETAIN in prod, DESTROY in dev
+            removal_policy=RemovalPolicy.RETAIN if Settings.ENVIRONMENT == "PROD" else RemovalPolicy.DESTROY # RETAIN in prod, DESTROY in dev
         )
 
         # SSM Parameter Store Outputs
