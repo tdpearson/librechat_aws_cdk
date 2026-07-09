@@ -22,11 +22,11 @@ The system SHALL create an ALB with ACM certificate (DNS validation via Route53)
 - **THEN** an ALB exists with ACM certificate, HTTP→HTTPS redirect, WAF WebACL associated, and a Route53 A record aliased to the ALB DNS name
 
 ### Requirement: Auto-scaling with health checks
-The system SHALL configure ECS service auto-scaling from 2 to 10 tasks based on CPU at 70% and memory at 80%, with a health check against `/api/health` on port 3080.
+The system SHALL configure ECS service auto-scaling from a configurable minimum (default 2) to 10 tasks based on CPU at 70% and memory at 80%, with a health check against `/api/health` on port 3080.
 
 #### Scenario: Auto-scaling is configured
 - **WHEN** ApplicationStack synthesizes
-- **THEN** the ECS service has min 2, max 10 tasks, with CPU and memory target tracking policies
+- **THEN** the ECS service has a minimum task count matching the configured setting, max 10 tasks, with CPU and memory target tracking policies
 
 ### Requirement: IAM least-privilege roles
 The task role SHALL have scoped permissions: S3 read/write on uploads bucket, Secrets Manager read on specific secrets, Bedrock InvokeModel on Claude Sonnet resource.

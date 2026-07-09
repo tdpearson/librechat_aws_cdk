@@ -8,11 +8,11 @@ The system SHALL create a VPC (10.0.0.0/16) with 3 Availability Zones, each cont
 - **THEN** the VPC has CIDR 10.0.0.0/16 with exactly 3 AZs, 3 public subnets, 3 private subnets, and 3 isolated subnets
 
 ### Requirement: Single NAT Gateway for cost savings
-The system SHALL create exactly 1 NAT Gateway in a single AZ for private subnet egress.
+The system SHALL create a configurable number of NAT Gateways in private subnets, defaulting to 3.
 
 #### Scenario: NAT Gateway count
 - **WHEN** NetworkStack synthesizes
-- **THEN** exactly 1 NAT Gateway is provisioned
+- **THEN** the number of NAT Gateways provisioned matches the configured setting
 
 ### Requirement: VPC Endpoints
 The system SHALL create S3 Gateway Endpoint and Interface Endpoints for ECR API, ECR DKR, Secrets Manager, CloudWatch Logs, and Bedrock Runtime.
