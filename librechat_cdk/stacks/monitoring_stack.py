@@ -22,13 +22,45 @@ class MonitoringStack(Stack):
         # Dashboard
         dashboard = cloudwatch.Dashboard(self, "LibreChatDashboard", dashboard_name="LibreChatPerformance")
         
-        # Widgets (simplified)
         dashboard.add_widgets(
+            cloudwatch.GraphWidget(
+                title="ECS CPU Utilization",
+                left=[ecs.Cluster.metric_cpu_utilization(ecs_cluster)]
+            ),
+            cloudwatch.GraphWidget(
+                title="ECS Memory Utilization",
+                left=[ecs.Cluster.metric_memory_utilization(ecs_cluster)]
+            ),
             cloudwatch.GraphWidget(
                 title="Aurora ACU",
                 left=[rds.DatabaseCluster.metric_serverless_database_capacity(rds_cluster)]
-            )
+            ),
+            cloudwatch.GraphWidget(
+                title="ALB Request Count",
+                left=[alb.metrics.request_count()]
+            ),
+            cloudwatch.GraphWidget(
+                title="ALB Target Response Time",
+                left=[alb.metrics.target_response_time()]
+            ),
+            cloudwatch.GraphWidget(
+                title="ALB 5xx Errors",
+                left=[alb.metrics.http_code_elb(code=elbv2.HttpCodeElb.ELB_5XX_COUNT)]
+            ),
+            cloudwatch.GraphWidget(
+                title="WAF Blocked Requests",
+                left=[cloudwatch.Metric(
+                    namespace="AWS/WAFv2",
+                    metric_name="BlockedRequests",
+                )]
+            ),
         )
+
+
+
+
+                )]
+            )
 
         # Alarms
         # ECS CPU > 80%
@@ -62,3 +94,16 @@ class MonitoringStack(Stack):
             comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
         )
         alb_5xx_alarm.add_alarm_action(cw_actions.SnsAction(alarm_topic))
+
+        # WAF Blocked > 100
+        waf_blocked_metric = cloudwatch.Metric(
+            namespace="AWS/WAFv2",
+            metric_name="BlockedRequests",
+        )
+        waf_blocked_alarm = cloudwatch.Alarm(self, "WafBlockedAlarm",
+            metric=waf_blocked_metric,
+            threshold=100,
+            evaluation_periods=1,
+            comparison_operator=cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        )
+        waf_blocked_alarm.add_alarm_action(cw_actions.SnsAction(alarm_topic))

@@ -13,6 +13,7 @@ from aws_cdk import (
     aws_s3 as s3,
     aws_wafv2 as wafv2,
     aws_applicationautoscaling as autoscaling,
+    aws_cloudwatch as cloudwatch,
 )
 from constructs import Construct
 from librechat_cdk.config.settings import Settings
@@ -224,6 +225,11 @@ class ApplicationStack(Stack):
         scaling.scale_on_cpu_utilization("CpuScaling",
             target_utilization_percent=70,
         )
-        # Note: Memory scaling in CDK v2 usually requires custom CloudWatch alarms and scaling policies
+        
+        # Memory scaling: scale when average memory utilization exceeds 80%
+        scaling.scale_on_memory_utilization("MemoryScaling",
+            target_utilization_percent=80,
+        )
+
 
 

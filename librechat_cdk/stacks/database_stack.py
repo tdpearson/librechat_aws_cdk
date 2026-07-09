@@ -114,6 +114,23 @@ class DatabaseStack(Stack):
             on_event_handler=self.pgvector_lambda
         )
 
+        # Secret sync Lambda
+
+        self.secret_sync_lambda = _lambda.Function(
+            self, "SecretSyncLambda",
+            runtime=_lambda.Runtime.PYTHON_3_12,
+            handler="index.handler",
+            code=_lambda.Code.from_asset("librechat_cdk/lambda/secret_sync"),
+            timeout=Duration.seconds(30),
+        )
+        self.db_url_secret.grant_read(self.secret_sync_lambda)
+
+        # Secret sync Custom Resource provider
+        self.secret_sync_provider = cr.Provider(
+            self, "SecretSyncProvider",
+            on_event_handler=self.secret_sync_lambda
+        )
+
         self.vector_extension_resource = CustomResource(
             self, "PgVectorExtensionResource",
             service_token=self.vector_provider.service_token,
@@ -122,6 +139,16 @@ class DatabaseStack(Stack):
                 "DBName": "postgres" # default db
             }
         )
+
+        self.secret_sync_resource = CustomResource(
+            self, "DbUrlSyncResource",
+            service_token=self.secret_sync_provider.service_token,
+            properties={
+                "ClusterEndpoint": self.cluster.cluster_endpoint.hostname,
+                "SecretName": self.db_url_secret.secret_name
+            }
+        )
+
 
         # SSM Parameter Store Outputs
         ssm.StringParameter(self, "DbEndpointParam",
