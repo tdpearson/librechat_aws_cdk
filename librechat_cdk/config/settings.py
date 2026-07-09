@@ -17,14 +17,18 @@ class Settings:
 
     # VPC
     VPC_CIDR = get_setting("VPC_CIDR", "10.0.0.0/16")
+    NAT_GATEWAYS = int(get_setting("NAT_GATEWAYS", "3"))
 
     # Aurora Serverless v2
+
     AURORA_MIN_ACU = float(get_setting("AURORA_MIN_ACU", "2.0"))
     AURORA_MAX_ACU = float(get_setting("AURORA_MAX_ACU", "8.0"))
 
     # ECS Fargate
     ECS_CPU = int(get_setting("ECS_CPU", "4096"))
     ECS_MEMORY = int(get_setting("ECS_MEMORY", "8192"))
+    ECS_MIN_CAPACITY = int(get_setting("ECS_MIN_CAPACITY", "2"))
+
 
     # Bedrock
     BEDROCK_REGION = get_setting("BEDROCK_REGION", "us-east-1")

@@ -219,7 +219,7 @@ class ApplicationStack(Stack):
 
         # Auto-scaling
         scaling = self.service.service.auto_scale_task_count(
-            min_capacity=2,
+            min_capacity=Settings.ECS_MIN_CAPACITY,
             max_capacity=10,
         )
         scaling.scale_on_cpu_utilization("CpuScaling",

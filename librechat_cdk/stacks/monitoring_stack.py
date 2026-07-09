@@ -59,8 +59,6 @@ class MonitoringStack(Stack):
 
 
 
-                )]
-            )
 
         # Alarms
         # ECS CPU > 80%

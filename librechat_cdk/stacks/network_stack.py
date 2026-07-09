@@ -17,9 +17,9 @@ class NetworkStack(Stack):
         self.vpc = ec2.Vpc(
             self, "LibreChatVPC",
             ip_addresses=ec2.IpAddresses.cidr(Settings.VPC_CIDR),
-            max_azs=3,
-             nat_gateways=3,
-            subnet_configuration=[
+             max_azs=3,
+             nat_gateways=Settings.NAT_GATEWAYS,
+             subnet_configuration=[
                 ec2.SubnetConfiguration(
                     name="Public",
                     subnet_type=ec2.SubnetType.PUBLIC,
