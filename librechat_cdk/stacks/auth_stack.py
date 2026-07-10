@@ -36,7 +36,7 @@ class AuthStack(Stack):
             auth_flows=cognito.AuthFlow(user_password=True),
             generate_secret=True,
             o_auth=cognito.OAuthSettings(
-                callback_urls=[f"https://{Settings.DOMAIN_NAME}/api/auth/callback"],
+                callback_urls=[f"https://{Settings.DOMAIN_NAME}/oauth/openid/callback"],
                 logout_urls=[f"https://{Settings.DOMAIN_NAME}/api/auth/logout"],
                 scopes=[
                     cognito.OAuthScope.EMAIL,
