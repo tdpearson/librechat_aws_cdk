@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Aurora Serverless v2 PostgreSQL cluster
-The system SHALL create an Aurora Serverless v2 PostgreSQL 15.5+ cluster with 2.0–8 ACU scaling, auto-pause disabled, backup retention 35 days, deletion protection enabled, and Performance Insights enabled.
+The system SHALL create an Aurora Serverless v2 PostgreSQL 15.4 cluster with 2.0–8 ACU scaling, auto-pause disabled, backup retention 35 days, deletion protection enabled, and Performance Insights enabled.
 
 #### Scenario: Aurora cluster is created
 - **WHEN** DatabaseStack synthesizes
@@ -19,7 +19,7 @@ The system SHALL create Secrets Manager secrets for Aurora credentials, JWT_SECR
 
 #### Scenario: Database secrets are created
 - **WHEN** DatabaseStack synthesizes
-- **THEN** secrets exist at `/librechat/aurora/credentials`, `/librechat/jwt/secret`, `/librechat/jwt/refresh`, and `/librechat/creds/key`
+- **THEN** secrets exist at `/librechat/db/master`, `/librechat/jwt/secret`, `/librechat/jwt/refresh`, and `/librechat/creds/key`
 
 ### Requirement: TLS enforcement
 The system SHALL enforce TLS on all database connections via parameter group setting `rds.force_ssl=1`.

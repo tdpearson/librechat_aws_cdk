@@ -1,11 +1,11 @@
 ## ADDED Requirements
 
-### Requirement: ECS Fargate task with 4 sidecar containers
-The system SHALL create an ECS Fargate task definition running LibreChat (port 3080), FerretDB (port 27017), Redis (port 6379), and RAG API (port 8000) as sidecar containers sharing 4096 CPU / 8192 MB memory.
+### Requirement: ECS Fargate task with 3 sidecar containers
+The system SHALL create an ECS Fargate task definition running LibreChat (port 3080), FerretDB (port 27017), and RAG API (port 8000) as sidecar containers, utilizing an external ElastiCache Serverless Redis cluster (port 6379), sharing 4096 CPU / 8192 MB memory.
 
-#### Scenario: Task definition has 4 containers
+#### Scenario: Task definition has 3 containers
 - **WHEN** ApplicationStack synthesizes
-- **THEN** the task definition has 4 container definitions: librechat, ferretdb, redis, and rag_api
+- **THEN** the task definition has 3 container definitions: librechat, ferretdb, and rag_api
 
 ### Requirement: LibreChat configured with OIDC and Bedrock
 LibreChat SHALL be configured with OIDC env vars from AuthStack (client ID, client secret, issuer URL, session secret), Bedrock region, Redis URI, and a custom entrypoint that generates `librechat.yaml`.

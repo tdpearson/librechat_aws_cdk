@@ -1,0 +1,15 @@
+## MODIFIED Requirements
+
+### Requirement: Aurora Serverless v2 PostgreSQL cluster
+The system SHALL create an Aurora Serverless v2 PostgreSQL 15.4+ cluster with 2.0–8 ACU scaling, auto-pause disabled, backup retention 35 days, deletion protection enabled, and Performance Insights enabled.
+
+#### Scenario: Aurora cluster is created
+- **WHEN** DatabaseStack synthesizes
+- **THEN** an Aurora Serverless v2 PostgreSQL cluster exists with min 2.0 ACU, max 8.0 ACU, backup retention 35 days, deletion protection enabled
+
+### Requirement: Secrets Manager for database credentials
+The system SHALL create Secrets Manager secrets for Aurora credentials, JWT_SECRET, JWT_REFRESH_SECRET, and CREDS_KEY.
+
+#### Scenario: Database secrets are created
+- **WHEN** DatabaseStack synthesizes
+- **THEN** secrets exist at `/librechat/db/master`, `/librechat/jwt/secret`, `/librechat/jwt/refresh`, and `/librechat/creds/key`
